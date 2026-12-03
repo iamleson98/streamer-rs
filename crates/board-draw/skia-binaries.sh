@@ -11,8 +11,8 @@
 # list shows each file's sha256 (https://github.com/rust-skia/skia-binaries/releases/tag/<tag>).
 set -euo pipefail
 
-SKIA_TAG=0.157.0
-KEY=30669978c3f39a73e8a7
+SKIA_TAG=0.158.0
+KEY=92f4495fa0fd94959e3b
 FEATURES=jpegd-jpege-pdf-textlayout # skia-safe's features in the workspace Cargo.toml
 
 dir="${1:?usage: skia-binaries.sh DIR}"
