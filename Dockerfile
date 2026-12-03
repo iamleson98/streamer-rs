@@ -17,7 +17,7 @@
 # (BuildKit sets TARGETARCH from --platform): an arm64 laptop building the amd64 image needs no
 # emulation, and on an amd64 runner nothing is cross-compiled. Debian 13, like the runtime image,
 # so the binary meets the glibc it was linked against.
-FROM --platform=$BUILDPLATFORM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
 ARG TARGETARCH
 
 WORKDIR /src
