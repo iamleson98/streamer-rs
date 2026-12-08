@@ -15,6 +15,17 @@ const READ_BUFFER: usize = 256 << 10;
 /// The longest ETag the site accepts.
 const ETAG_MAX_LEN: usize = 128;
 
+/// The least the whole upload may take: the plan call, the retries' waits and a small file's parts.
+const UPLOAD_DEADLINE_FLOOR: Duration = Duration::from_secs(10 * 60);
+/// What each GiB of the file adds: a slow but realistic uplink (about 1 MiB/s). A part that crawls
+/// would otherwise keep the lease alive for ten minutes a try, 64 MiB at a time, for hours.
+const UPLOAD_SECONDS_PER_GIB: u64 = 1024;
+
+/// How long the whole upload of a `size` byte file may take before it is given up.
+fn upload_deadline(size: u64) -> Duration {
+    UPLOAD_DEADLINE_FLOOR + Duration::from_secs(size.div_ceil(1 << 30) * UPLOAD_SECONDS_PER_GIB)
+}
+
 /// Why the upload failed. Whatever the cause, the render ends as `render_failed`; the messages carry
 /// no address, signature or answer.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -27,6 +38,8 @@ pub enum UploadError {
     File,
     #[error("storage did not take a part")]
     Storage,
+    #[error("the upload took longer than it may")]
+    TooSlow,
 }
 
 /// What the retries wait and how long a part may take.
@@ -68,6 +81,23 @@ pub async fn upload(
         .await
         .map_err(|_| UploadError::File)?
         .len();
+    tokio::time::timeout(
+        upload_deadline(size),
+        send(api, http, worker_id, request_id, file, limits, size),
+    )
+    .await
+    .map_err(|_| UploadError::TooSlow)?
+}
+
+async fn send(
+    api: &ApiClient,
+    http: &reqwest::Client,
+    worker_id: &str,
+    request_id: &str,
+    file: &Path,
+    limits: UploadLimits,
+    size: u64,
+) -> Result<(i64, Vec<UploadedPart>), UploadError> {
     let size_bytes = i64::try_from(size).map_err(|_| UploadError::File)?;
     let input = UploadInput {
         worker_id: worker_id.to_owned(),
@@ -175,6 +205,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use stream_common::key::Secret;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn the_upload_deadline_grows_with_the_file() {
+        assert_eq!(upload_deadline(1), Duration::from_secs(600 + 1024));
+        assert_eq!(
+            upload_deadline(3 << 30),
+            Duration::from_secs(600 + 3 * 1024)
+        );
+        assert!(upload_deadline(3 << 30) < Duration::from_secs(2 * 3600));
+    }
 
     /// A part as storage got it: number, content-length header, transfer-encoding header, body.
     type Received = (u32, Option<String>, Option<String>, Vec<u8>);

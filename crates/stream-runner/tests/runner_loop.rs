@@ -119,6 +119,12 @@ struct ApiState {
     lease_ahead: Option<Duration>,
     /// Answer 503 to finishes.
     finish_unavailable: bool,
+    /// Answer 503 to this many finishes, then take them.
+    finish_unavailable_for: usize,
+    /// From this many finishes on, answer heartbeats with 409 (the site gave the request up).
+    conflict_from_finish: Option<usize>,
+    /// Once a finish was asked, answer heartbeats with 503 (the site is out of reach).
+    outage_after_finish: bool,
     finish_calls: usize,
     releases: Vec<Value>,
     bad_token_calls: usize,
@@ -168,6 +174,9 @@ async fn heartbeat(
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if s.outage_after_finish && s.finish_calls > 0 {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if s.heartbeats_conflict {
         return StatusCode::CONFLICT.into_response();
     }
@@ -194,7 +203,10 @@ async fn finish(
     let mut s = state.lock().unwrap();
     s.bodies.push(body.clone());
     s.finish_calls += 1;
-    if s.finish_unavailable {
+    if s.conflict_from_finish.is_some_and(|n| s.finish_calls >= n) {
+        s.heartbeats_conflict = true;
+    }
+    if s.finish_unavailable || s.finish_calls <= s.finish_unavailable_for {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let mut value: Value = serde_json::from_str(&body).unwrap();
@@ -272,6 +284,7 @@ struct Fixture {
     addr: SocketAddr,
     lease_timeout: Duration,
     stop_grace: Duration,
+    finish_grace: Duration,
     request_timeout: Duration,
     stall_timeout: Duration,
     private_pem: String,
@@ -344,6 +357,7 @@ impl Fixture {
             // the lease shorten it.
             lease_timeout: Duration::from_secs(30),
             stop_grace: Duration::from_secs(3),
+            finish_grace: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(60),
             private_pem,
@@ -412,6 +426,7 @@ impl Fixture {
         s.resume_delay = Duration::from_millis(20);
         s.resume_window = Duration::from_secs(60);
         s.stop_grace = self.stop_grace;
+        s.finish_grace = self.finish_grace;
         s.request_timeout = self.request_timeout;
         s.stall_timeout = self.stall_timeout;
         s.media_hosts = vec!["store.example".to_owned()];
@@ -848,6 +863,85 @@ async fn a_shutdown_makes_one_short_report() {
         .expect("the runner stops without retrying the report")
         .unwrap();
     assert_eq!(fx.state.lock().unwrap().finish_calls, 1);
+}
+
+#[tokio::test]
+async fn the_finish_is_tried_again_for_longer_than_a_few_tries_while_the_lease_lasts() {
+    let mut fx = Fixture::new("ok", "ok").await;
+    fx.state.lock().unwrap().finish_unavailable_for = 8;
+    fx.queue("YOUTUBE", LABEL);
+    fx.run_until(|s| !s.finishes.is_empty()).await;
+    let s = fx.state.lock().unwrap();
+    assert_eq!(s.finish_calls, 9);
+    assert!(
+        s.heartbeats.len() > 1,
+        "the lease is kept while the report waits"
+    );
+}
+
+#[tokio::test]
+async fn the_finish_is_given_up_when_the_site_says_it_no_longer_holds_the_stream() {
+    let mut fx = Fixture::new("ok", "ok").await;
+    {
+        let mut s = fx.state.lock().unwrap();
+        s.finish_unavailable = true;
+        s.conflict_from_finish = Some(2);
+    }
+    fx.queue("YOUTUBE", LABEL);
+    let logs = fx.logs.clone();
+    fx.run_until(move |_| logs.text().contains("gave the stream up before the report"))
+        .await;
+    let s = fx.state.lock().unwrap();
+    assert!(
+        s.finish_calls >= 2 && s.finish_calls < 20,
+        "{}",
+        s.finish_calls
+    );
+    assert!(s.finishes.is_empty());
+}
+
+#[tokio::test]
+async fn a_lease_that_ran_out_here_still_lets_the_report_through_when_the_site_returns() {
+    let mut fx = Fixture::new("ok", "ok").await;
+    fx.lease_timeout = Duration::from_millis(400);
+    {
+        let mut s = fx.state.lock().unwrap();
+        s.finish_unavailable = true;
+        s.outage_after_finish = true;
+    }
+    fx.queue("YOUTUBE", LABEL);
+    let state = fx.state.clone();
+    tokio::spawn(async move {
+        while state.lock().unwrap().finish_calls == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The lease (400 ms) runs out during the outage, then the site is back.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mut s = state.lock().unwrap();
+        s.finish_unavailable = false;
+        s.outage_after_finish = false;
+    });
+    fx.run_until(|s| !s.finishes.is_empty()).await;
+    let text = fx.logs.text();
+    assert!(text.contains("no heartbeat got through"), "{text}");
+    assert!(fx.finishes()[0].get("failure_code").is_none());
+}
+
+#[tokio::test]
+async fn the_report_is_given_up_when_the_grace_after_the_lease_is_over() {
+    let mut fx = Fixture::new("ok", "ok").await;
+    fx.lease_timeout = Duration::from_millis(400);
+    fx.finish_grace = Duration::from_millis(300);
+    {
+        let mut s = fx.state.lock().unwrap();
+        s.finish_unavailable = true;
+        s.outage_after_finish = true;
+    }
+    fx.queue("YOUTUBE", LABEL);
+    let logs = fx.logs.clone();
+    fx.run_until(move |_| logs.text().contains("within the grace"))
+        .await;
+    assert!(fx.finishes().is_empty());
 }
 
 #[tokio::test]

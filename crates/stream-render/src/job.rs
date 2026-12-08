@@ -3,6 +3,7 @@
 //! render's directory is deleted before the next claim.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use stream_common::api::{ApiClient, ApiError, RenderClaim, RenderFinishInput, UploadedPart};
 use stream_common::redact::register_secret;
@@ -11,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::card::Card;
 use crate::config::Settings;
 use crate::engine::{RenderEngine, RenderJob, race};
-use crate::heartbeat::{Heartbeat, HeartbeatTiming};
+use crate::heartbeat::{Heartbeat, HeartbeatTiming, LeaseLost};
 use crate::media;
 use crate::upload::{self, UploadLimits};
 
@@ -41,6 +42,9 @@ pub enum Ended {
     /// The worker is shutting down: the lease is left to run out, and the site queues the render again.
     Shutdown,
 }
+
+/// The longest wait between two tries of the finish report.
+const MAX_FINISH_WAIT: Duration = Duration::from_secs(30);
 
 /// A finished render, uploaded and waiting for the finish call.
 #[derive(Debug, PartialEq, Eq)]
@@ -126,11 +130,9 @@ impl<E: RenderEngine> Worker<E> {
     /// Runs one claimed render and tells the site how it ended.
     pub async fn render(&self, claim: RenderClaim) {
         let request = claim.request_id.clone();
-        if !plain_id(&request) || !plain_id(&claim.recording_id) || claim.duration_ms <= 0 {
+        let valid = plain_id(&request) && plain_id(&claim.recording_id) && claim.duration_ms > 0;
+        if !valid {
             tracing::error!("the site sent a render this worker cannot run");
-            self.finish(&request, Err(Ended::Failed(FinishCode::RenderFailed)))
-                .await;
-            return;
         }
         let _token = register_secret(claim.render_token.expose());
         tracing::info!(duration_ms = claim.duration_ms, "render started");
@@ -143,20 +145,26 @@ impl<E: RenderEngine> Worker<E> {
                 lease_timeout: self.settings.lease_timeout,
             },
         );
-        let result = match WorkDir::create(self.settings.work_dir.join(&request)).await {
-            Ok(work) => {
-                let result = self.produce(&claim, &work.path, &heartbeat).await;
-                work.remove().await;
-                result
+        let result = if !valid {
+            Err(Ended::Failed(FinishCode::RenderFailed))
+        } else {
+            match WorkDir::create(self.settings.work_dir.join(&request)).await {
+                Ok(work) => {
+                    let result = self.produce(&claim, &work.path, &heartbeat).await;
+                    work.remove().await;
+                    result
+                }
+                Err(_) => Err(Ended::Failed(FinishCode::RenderFailed)),
             }
-            Err(_) => Err(Ended::Failed(FinishCode::RenderFailed)),
         };
         let result = match (result, heartbeat.reason()) {
             (Err(_), Some(_)) => Err(Ended::LeaseLost),
             (other, _) => other,
         };
+        // The lease is kept until the site has the report: a finish that waits for the site to come
+        // back would otherwise lose the render when the lease runs out.
+        self.finish(&request, result, &heartbeat).await;
         heartbeat.finish().await;
-        self.finish(&request, result).await;
     }
 
     async fn produce(
@@ -233,8 +241,10 @@ impl<E: RenderEngine> Worker<E> {
     /// Tells the site how the render ended. A render the worker was told to leave (the site asked for a
     /// stop, or says it does not hold it, or was out of reach for the whole lease) is not reported: the
     /// site knows. One left for a shutdown is not either:
-    /// the lease runs out and the site queues it again.
-    async fn finish(&self, request: &str, result: Result<Rendered, Ended>) {
+    /// the lease runs out and the site queues it again. The report is tried again, waiting longer each
+    /// time, until the site takes it, refuses it for good or says it no longer holds the render, or (when the lease
+    /// only ran out on this side) the grace is over: the site still takes a late finish until its sweep.
+    async fn finish(&self, request: &str, result: Result<Rendered, Ended>, heartbeat: &Heartbeat) {
         let mut input = RenderFinishInput {
             worker_id: self.settings.worker_id.clone(),
             ..Default::default()
@@ -259,14 +269,33 @@ impl<E: RenderEngine> Worker<E> {
                 return;
             }
         }
-        for attempt in 1..=self.settings.attempts {
+        let mut wait = self.settings.retry_delay;
+        let mut gone_since: Option<Instant> = None;
+        loop {
             match self.api.render_finish(request, &input).await {
                 Ok(()) => return,
-                Err(ApiError::Unavailable) if attempt < self.settings.attempts => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(self.settings.retry_delay) => {}
-                        _ = self.shutdown.cancelled() => return,
+                Err(ApiError::Unavailable) => {
+                    match heartbeat.reason() {
+                        Some(LeaseLost::Stopped) => {
+                            tracing::info!("the site gave the render up before the finish");
+                            return;
+                        }
+                        Some(LeaseLost::Expired) => {
+                            let since = *gone_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= self.settings.finish_grace {
+                                tracing::error!(
+                                    "the finish was not taken within the grace after the lease ran out"
+                                );
+                                return;
+                            }
+                        }
+                        None => {}
                     }
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = self.shutdown.cancelled() => return,
+                    }
+                    wait = wait.saturating_mul(2).min(MAX_FINISH_WAIT);
                 }
                 Err(error) => {
                     tracing::error!(%error, "the site did not take the finish");

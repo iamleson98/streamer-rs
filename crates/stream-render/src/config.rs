@@ -57,6 +57,10 @@ pub struct Settings {
     /// Tries of each part, and of the finish call, before giving up.
     pub attempts: usize,
     pub retry_delay: Duration,
+    /// How long the finish report is still tried after the lease ran out on this side. The site sweeps
+    /// a lost lease within about a minute of being back and answers "not held" after that, so the cap
+    /// only matters for a site that keeps answering "unavailable" to this one report.
+    pub finish_grace: Duration,
 }
 
 impl Settings {
@@ -79,6 +83,7 @@ impl Settings {
             part_timeout: Duration::from_secs(10 * 60),
             attempts: 3,
             retry_delay: Duration::from_secs(3),
+            finish_grace: Duration::from_secs(10 * 60),
         }
     }
 
