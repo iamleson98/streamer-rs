@@ -29,10 +29,23 @@ pub const MAX_BOARD_BYTES: usize = 64 << 20;
 /// The most a deck page picture may be.
 pub const MAX_PICTURE_BYTES: usize = 20 << 20;
 
-/// Why a read failed: always the recording being unreadable, with a reason that names no address.
+/// What a failed local file write says; it is the machine's trouble (a full disk), not the recording's.
+const CANNOT_CREATE: &str = "cannot create a file";
+const CANNOT_WRITE: &str = "cannot write a file";
+
+/// Why a read failed: the recording being unreadable, or (see `is_local`) this machine failing to
+/// keep a file, with a reason that names no address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("recording unreadable: {0}")]
 pub struct ReadError(pub &'static str);
+
+impl ReadError {
+    /// Whether the failure is this machine's (it could not create or write a file), so that trying
+    /// the render again may work and the recording is not to blame.
+    pub fn is_local(&self) -> bool {
+        self.0 == CANNOT_CREATE || self.0 == CANNOT_WRITE
+    }
+}
 
 /// Reads of one recording.
 #[derive(Debug)]
@@ -230,7 +243,7 @@ impl RecordingReader {
         let mut file = options
             .open(&part)
             .await
-            .map_err(|_| ReadError("cannot create a file"))?;
+            .map_err(|_| ReadError(CANNOT_CREATE))?;
         let mut have: u64 = 0;
         for attempt in 0..self.attempts {
             if attempt > 0 {
@@ -253,12 +266,8 @@ impl RecordingReader {
                 }
             } else if have > 0 {
                 // The range was ignored: the whole file starts again.
-                file.set_len(0)
-                    .await
-                    .map_err(|_| ReadError("cannot write a file"))?;
-                file.rewind()
-                    .await
-                    .map_err(|_| ReadError("cannot write a file"))?;
+                file.set_len(0).await.map_err(|_| ReadError(CANNOT_WRITE))?;
+                file.rewind().await.map_err(|_| ReadError(CANNOT_WRITE))?;
                 have = 0;
             }
             loop {
@@ -270,20 +279,18 @@ impl RecordingReader {
                         }
                         file.write_all(&chunk)
                             .await
-                            .map_err(|_| ReadError("cannot write a file"))?;
+                            .map_err(|_| ReadError(CANNOT_WRITE))?;
                     }
                     Ok(None) => break,
                     Err(_) => break,
                 }
             }
             if have == size {
-                file.flush()
-                    .await
-                    .map_err(|_| ReadError("cannot write a file"))?;
+                file.flush().await.map_err(|_| ReadError(CANNOT_WRITE))?;
                 drop(file);
                 return tokio::fs::rename(&part, dest)
                     .await
-                    .map_err(|_| ReadError("cannot write a file"));
+                    .map_err(|_| ReadError(CANNOT_WRITE));
             }
         }
         let _ = tokio::fs::remove_file(&part).await;

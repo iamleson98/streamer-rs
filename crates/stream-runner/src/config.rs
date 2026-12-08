@@ -48,6 +48,10 @@ pub struct Settings {
     pub probe_timeout: Duration,
     pub probe_retry_delay: Duration,
     pub finish_retry_delay: Duration,
+    /// How long the finish report is still tried after the lease ran out on this side. The site sweeps
+    /// a lost lease within about a minute of being back and answers "not held" after that, so the cap
+    /// only matters for a site that keeps answering "unavailable" to this one report.
+    pub finish_grace: Duration,
     pub request_timeout: Duration,
     /// ffmpeg is stopped when the position in the file has not moved for this long.
     pub stall_timeout: Duration,
@@ -78,6 +82,7 @@ impl Settings {
             probe_timeout: Duration::from_secs(45),
             probe_retry_delay: Duration::from_secs(3),
             finish_retry_delay: Duration::from_secs(3),
+            finish_grace: Duration::from_secs(10 * 60),
             request_timeout: Duration::from_secs(10),
             stall_timeout: Duration::from_secs(60),
             overrun_slack: Duration::from_secs(60),

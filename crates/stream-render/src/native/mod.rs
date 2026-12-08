@@ -64,7 +64,11 @@ enum RunError {
 impl From<ReadError> for RunError {
     fn from(error: ReadError) -> Self {
         tracing::error!(%error, "the recording could not be read");
-        Self::Unreadable
+        if error.is_local() {
+            Self::Failed
+        } else {
+            Self::Unreadable
+        }
     }
 }
 
@@ -516,6 +520,22 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(text.as_bytes()).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn a_file_this_machine_cannot_write_is_a_retryable_failure_not_an_unreadable_recording() {
+        assert_eq!(
+            RunError::from(ReadError("cannot write a file")),
+            RunError::Failed
+        );
+        assert_eq!(
+            RunError::from(ReadError("cannot create a file")),
+            RunError::Failed
+        );
+        assert_eq!(
+            RunError::from(ReadError("a file is larger than its manifest says")),
+            RunError::Unreadable
+        );
     }
 
     #[test]

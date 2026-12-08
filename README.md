@@ -158,6 +158,14 @@ Measured per render on a 4-vCPU host (OVH d2-8): a 10-minute board with a 60 s c
 at four pieces. Size a unit for the cores it renders on and about 1 GiB per render (`render-compare` measures it:
 `crates/render-compare`).
 
+## Child processes when the parent dies
+
+Nothing in the code kills ffmpeg or ffprobe if their parent process is killed outside a container (the code only
+kills them when it is dropped or stops normally); the container's process namespace does it. So run the
+runner as the first process of its own PID namespace (a container of its own, no `shareProcessNamespace`), and run
+the render worker under an init (`docker run --init`, or an init in the image's entrypoint), never sharing a
+process namespace with another container. Then, when the parent dies, every child goes with it.
+
 ## Images and releases
 
 Two images are published, both multi-architecture (`linux/amd64`, `linux/arm64`), both from the one tag:

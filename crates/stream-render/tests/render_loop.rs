@@ -93,6 +93,9 @@ struct Site {
     /// Heartbeat number (from 1) from which the site answers 409: the worker does not hold it.
     conflict_from: Option<usize>,
     finish_503s: usize,
+    finish_calls: usize,
+    /// Once a finish was asked, answer heartbeats with 503.
+    outage_after_finish: bool,
     finishes: Vec<Value>,
     uploads_asked: usize,
     parts: Vec<(u32, Vec<u8>)>,
@@ -151,6 +154,9 @@ async fn start_site() -> (SiteState, String) {
                     s.heartbeat_auth
                         .push(headers["authorization"].to_str().unwrap().to_owned());
                     let n = s.heartbeats.len();
+                    if s.outage_after_finish && s.finish_calls > 0 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     if s.conflict_from.is_some_and(|from| n >= from) {
                         return StatusCode::CONFLICT.into_response();
                     }
@@ -183,6 +189,7 @@ async fn start_site() -> (SiteState, String) {
             "/api/v4/lms/stream_worker/render/{id}/finish",
             post(|State(site): State<SiteState>, Json(body): Json<Value>| async move {
                 let mut s = site.lock().unwrap();
+                s.finish_calls += 1;
                 if s.finish_503s > 0 {
                     s.finish_503s -= 1;
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -556,6 +563,92 @@ async fn the_finish_is_tried_again_when_the_site_is_busy() {
     f.queue(claim(REQUEST, 3000));
     f.run_until(finishes).await;
     assert_eq!(f.site.lock().unwrap().finishes.len(), 1);
+}
+
+#[tokio::test]
+async fn the_finish_outlasts_a_long_outage_while_the_lease_is_kept() {
+    // Eight busy answers wait 10 ms doubling: far longer than the three tries of old, and longer than
+    // the lease timeout (500 ms) would allow without the heartbeat.
+    let f = Fixture::new(Plan::Fail(FinishCode::RenderFailed)).await;
+    f.site.lock().unwrap().finish_503s = 8;
+    f.queue(claim(REQUEST, 3000));
+    f.run_until(finishes).await;
+    let site = f.site.lock().unwrap();
+    assert_eq!(site.finishes.len(), 1);
+    assert_eq!(site.finish_calls, 9);
+}
+
+/// Runs the worker until the logs say `message` (or fails after 10 s), then shuts it down.
+async fn run_until_logged(f: &Fixture, message: &str) {
+    let worker = f.worker();
+    let handle = tokio::spawn(async move { worker.run().await });
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let text = String::from_utf8_lossy(&logs().0.lock().unwrap()).into_owned();
+            if text.contains(message) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    f.shutdown.cancel();
+    handle.await.unwrap();
+    seen.unwrap_or_else(|_| panic!("the logs never said {message:?}"));
+}
+
+#[tokio::test]
+async fn the_finish_is_given_up_when_the_site_says_it_no_longer_holds_the_render() {
+    let f = Fixture::new(Plan::Fail(FinishCode::RenderFailed)).await;
+    {
+        let mut site = f.site.lock().unwrap();
+        site.finish_503s = usize::MAX;
+        site.conflict_from = Some(8);
+    }
+    f.queue(claim(REQUEST, 3000));
+    run_until_logged(&f, "gave the render up before the finish").await;
+    assert!(f.site.lock().unwrap().finishes.is_empty());
+}
+
+#[tokio::test]
+async fn a_lease_that_ran_out_here_still_lets_the_finish_through_when_the_site_returns() {
+    let f = Fixture::new(Plan::Fail(FinishCode::RenderFailed)).await;
+    {
+        let mut site = f.site.lock().unwrap();
+        site.finish_503s = usize::MAX;
+        site.outage_after_finish = true;
+    }
+    f.queue(claim(REQUEST, 3000));
+    let site = f.site.clone();
+    tokio::spawn(async move {
+        while site.lock().unwrap().finish_calls == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The lease (500 ms) runs out during the outage, then the site is back.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mut s = site.lock().unwrap();
+        s.finish_503s = 0;
+        s.outage_after_finish = false;
+    });
+    f.run_until(finishes).await;
+    assert_eq!(
+        f.site.lock().unwrap().finishes[0]["failure_code"],
+        "render_failed"
+    );
+}
+
+#[tokio::test]
+async fn the_finish_is_given_up_when_the_grace_after_the_lease_is_over() {
+    let mut f = Fixture::new(Plan::Fail(FinishCode::RenderFailed)).await;
+    f.settings.finish_grace = Duration::from_millis(300);
+    {
+        let mut site = f.site.lock().unwrap();
+        site.finish_503s = usize::MAX;
+        site.outage_after_finish = true;
+    }
+    f.queue(claim(REQUEST, 3000));
+    run_until_logged(&f, "not taken within the grace").await;
+    assert!(f.site.lock().unwrap().finishes.is_empty());
 }
 
 #[tokio::test]

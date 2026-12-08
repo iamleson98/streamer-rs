@@ -26,8 +26,8 @@ use crate::probe;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How many of ffmpeg's last error lines are kept to tell what went wrong.
 const KEPT_STDERR_LINES: usize = 20;
-/// How many times a claim is finished before the runner lets the site's lease sweep take over.
-const FINISH_ATTEMPTS: usize = 3;
+/// The longest wait between two tries of the finish report.
+const MAX_FINISH_WAIT: Duration = Duration::from_secs(30);
 /// How much of the file may be missing at the end of a run that ffmpeg calls successful (the file's
 /// length is the request's, to within the render's rounding).
 const END_SLACK_MS: i64 = 5_000;
@@ -142,7 +142,6 @@ impl Runner {
             .position()
             .load(Ordering::Relaxed)
             .clamp(0, claim.file_ms().max(0));
-        drop(heartbeat);
 
         let (failure_code, streamed_ms) = match outcome {
             Outcome::Done => (None, claim.file_ms().max(0)),
@@ -153,6 +152,7 @@ impl Runner {
                 return;
             }
             Outcome::Released => {
+                drop(heartbeat);
                 self.release(&claim.request_id).await;
                 return;
             }
@@ -170,13 +170,21 @@ impl Runner {
             failure_code,
             streamed_ms,
         };
-        self.finish(&claim.request_id, &input).await;
+        self.finish(&claim.request_id, &input, &heartbeat).await;
     }
 
-    /// Reports how the stream ended. Once the runner is shutting down it is one short attempt: the
-    /// process is about to be stopped, and the site's lease sweep covers a report that is lost.
-    async fn finish(&self, request_id: &str, input: &FinishInput) {
-        for attempt in 1..=FINISH_ATTEMPTS {
+    /// Reports how the stream ended. The heartbeat keeps the lease alive until the site takes the
+    /// report, and the report is tried again, waiting longer each time, until the site answers for good (or says it
+    /// gave the request up). A lease that only ran out on this side leaves the site able to take a late
+    /// report until its sweep, so the tries go on for `finish_grace` more. Once the runner is
+    /// shutting down it is one short attempt: the process is about to be stopped, and the site's
+    /// lease sweep covers a report that is lost. A heartbeat that already ended because the teacher
+    /// asked to stop renews nothing, so the tries last as long as a lease then.
+    async fn finish(&self, request_id: &str, input: &FinishInput, heartbeat: &Heartbeat) {
+        let started = Instant::now();
+        let mut wait = self.settings.finish_retry_delay;
+        let mut gone_since: Option<Instant> = None;
+        loop {
             let call = self.client.finish(request_id, input);
             let result = if self.shutdown.is_cancelled() {
                 tokio::time::timeout(self.settings.shutdown_report_timeout, call)
@@ -192,10 +200,36 @@ impl Runner {
                     tracing::info!(request_id, "the site no longer holds the stream");
                     return;
                 }
-                Err(ApiError::Unavailable)
-                    if attempt < FINISH_ATTEMPTS && !self.shutdown.is_cancelled() =>
-                {
-                    tokio::time::sleep(self.settings.finish_retry_delay).await;
+                Err(ApiError::Unavailable) if !self.shutdown.is_cancelled() => {
+                    let ran_out = match heartbeat.reason() {
+                        Some(StopReason::NotHeld) => {
+                            tracing::info!(
+                                request_id,
+                                "the site gave the stream up before the report"
+                            );
+                            return;
+                        }
+                        Some(StopReason::LeaseLost) => true,
+                        Some(StopReason::Requested) => {
+                            started.elapsed() >= self.settings.lease_timeout
+                        }
+                        None => false,
+                    };
+                    if ran_out {
+                        let since = *gone_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= self.settings.finish_grace {
+                            tracing::error!(
+                                request_id,
+                                "the report was not taken within the grace after the lease ran out"
+                            );
+                            return;
+                        }
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = self.shutdown.cancelled() => {}
+                    }
+                    wait = (wait * 2).min(MAX_FINISH_WAIT);
                 }
                 Err(error) => {
                     tracing::error!(%error, request_id, "could not report how the stream ended");
