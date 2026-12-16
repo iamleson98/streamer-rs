@@ -34,7 +34,7 @@ COPY lesson-replay/static/fonts/*.woff2 /fonts/
 # Ubuntu 24.04 (glibc 2.39), and a binary linked on Debian 13 (glibc 2.41) would not start there.
 # Pinned by digest (dependabot moves tag and digest together; rust-toolchain.toml holds the same
 # version, so raise both).
-FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 ARG TARGETARCH
 
 WORKDIR /src
