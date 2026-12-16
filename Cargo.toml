@@ -43,7 +43,7 @@ aws-lc-rs = "=1.19.0"
 base64 = "=0.23.1"
 nix = { version = "=0.32.0", default-features = false, features = ["signal", "resource"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "process", "signal", "time", "io-util", "sync", "fs", "net"] }
@@ -57,9 +57,9 @@ bytes = "=1.12.2"
 futures-util = { version = "=0.3.34", default-features = false, features = ["std", "sink"] }
 flate2 = "=1.1.11"
 perfect_freehand = "=0.1.1"
-taffy = { version = "=0.16.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
 roxmltree = "=0.21.2"
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 # The features are the ones a prebuilt binary exists for (jpegd-jpege-pdf-textlayout); see board-draw/README.md.
 skia-safe = { version = "=0.158.0", default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "jpeg", "textlayout"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "handshake"] }
